@@ -1,0 +1,11 @@
+# Secrets et fichiers locaux : ne jamais versionner
+.secrets/
+.env
+.env.*
+*.key
+supabase/.temp/
+supabase/.branches/
+__pycache__/
+node_modules/
+build/
+template/
