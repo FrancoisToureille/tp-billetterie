@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Billetterie</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 960px; margin: 1rem auto; padding: 0 1rem; }
+  section { border: 1px solid #ccc; padding: .8rem 1rem; margin: 1rem 0; border-radius: 4px; }
+  h2 { margin-top: 0; font-size: 1.1rem; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { border-bottom: 1px solid #ddd; padding: .35rem; text-align: left; vertical-align: middle; }
+  input, select, button { font: inherit; padding: .3rem .5rem; margin: .15rem 0; }
+  #msg { position: sticky; top: 0; padding: .5rem .8rem; background: #ffd9d9; display: none; z-index: 5; }
+  #msg.ok { background: #d4f5d9; }
+  .qr { width: 140px; height: 140px; image-rendering: pixelated; }
+  .muted { color: #666; } .full { color: #b00020; font-weight: 600; }
+  .tickets { display: flex; flex-wrap: wrap; gap: 1rem; }
+  .ticket { border: 1px solid #ccc; padding: .5rem; border-radius: 4px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div id="msg"></div>
+<header>
+  <strong>Billetterie</strong>
+  <span id="who" class="muted"></span>
+  <button id="logout" class="hidden" data-act="logout">Se déconnecter</button>
+</header>
+
+<section id="auth" class="hidden">
+  <h2>Connexion / inscription</h2>
+  <input id="email" type="email" placeholder="e-mail" autocomplete="username">
+  <input id="password" type="password" placeholder="mot de passe (6 car. min.)" autocomplete="current-password">
+  <select id="role">
+    <option value="participant">Participant</option>
+    <option value="organizer">Organisateur</option>
+  </select>
+  <button data-act="login">Se connecter</button>
+  <button data-act="signup">Créer un compte (avec le rôle choisi)</button>
+  <p class="muted">Le rôle n'est utilisé qu'à l'inscription ; il ne peut plus être modifié ensuite.</p>
+</section>
+
+<div id="app" class="hidden">
+  <section>
+    <h2>Événements à venir <span class="muted">(places restantes en temps réel)</span></h2>
+    <table><thead><tr><th>Titre</th><th>Date</th><th>Lieu</th><th>Places restantes</th><th></th></tr></thead>
+    <tbody id="events"></tbody></table>
+  </section>
+
+  <div id="participant" class="hidden">
+    <section>
+      <h2>Mes réservations</h2>
+      <table><thead><tr><th>Événement</th><th>Statut</th><th></th></tr></thead><tbody id="my-res"></tbody></table>
+    </section>
+    <section>
+      <h2>Mes billets</h2>
+      <div id="my-tickets" class="tickets"></div>
+    </section>
+  </div>
+
+  <div id="organizer" class="hidden">
+    <section>
+      <h2>Créer / modifier un événement</h2>
+      <input type="hidden" id="ev-id">
+      <input id="ev-title" placeholder="titre">
+      <input id="ev-date" type="datetime-local">
+      <input id="ev-loc" placeholder="lieu">
+      <input id="ev-cap" type="number" min="1" placeholder="capacité">
+      <button data-act="save-event">Enregistrer</button>
+      <button data-act="reset-event">Nouveau</button>
+      <table><thead><tr><th>Mes événements</th><th>Date</th><th>Capacité</th><th>Prises</th><th></th></tr></thead>
+      <tbody id="my-events"></tbody></table>
+    </section>
+    <section>
+      <h2>Ventes par canal (mes événements)</h2>
+      <table><thead><tr><th>Événement</th><th>Canal</th><th>Places tenues</th><th>Confirmées</th></tr></thead>
+      <tbody id="sales"></tbody></table>
+    </section>
+    <section>
+      <h2>Réservations de mes événements</h2>
+      <table><thead><tr><th>Événement</th><th>Canal</th><th>Client</th><th>Statut</th><th>Créée</th></tr></thead>
+      <tbody id="org-res"></tbody></table>
+    </section>
+  </div>
+</div>
+
+<script src="config.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script>
+if (!window.APP_CONFIG) { document.body.innerHTML = "<p>config.js manquant : lancez <code>scripts/make_front_config.sh</code></p>"; throw new Error("config.js manquant"); }
+const sb = supabase.createClient(APP_CONFIG.SUPABASE_URL, APP_CONFIG.SUPABASE_ANON_KEY);
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmt = (d) => new Date(d).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" });
+const STATUS = { pending: "en attente de confirmation", confirmed: "confirmée", cancelled: "annulée", expired: "expirée" };
+
+let user = null, role = null, events = new Map(), liveChannel = null, bookKeys = {}, refreshTimer = null;
+
+function note(text, ok = false) {
+  const m = $("msg"); m.textContent = text; m.className = ok ? "ok" : ""; m.style.display = "block";
+  clearTimeout(note.t); note.t = setTimeout(() => (m.style.display = "none"), 6000);
+}
+async function rpc(name, args) {
+  const { data, error } = await sb.rpc(name, args);
+  if (error) throw new Error(error.message);
+  return data;
+}
+const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { note(e.message || String(e)); } };
+
+// ---------- Authentification ----------
+async function login() {
+  const { error } = await sb.auth.signInWithPassword({ email: $("email").value, password: $("password").value });
+  if (error) throw error;
+}
+async function signup() {
+  const { data, error } = await sb.auth.signUp({ email: $("email").value, password: $("password").value,
+    options: { data: { role: $("role").value } } });
+  if (error) throw error;
+  if (!data.session) note("Compte créé : confirmez l'e-mail puis connectez-vous.", true);
+}
+async function bootstrap(session) {
+  if (!session) {
+    user = null; role = null;
+    if (liveChannel) { sb.removeChannel(liveChannel); liveChannel = null; }
+    $("auth").classList.remove("hidden"); $("app").classList.add("hidden"); $("logout").classList.add("hidden");
+    $("who").textContent = ""; return;
+  }
+  user = session.user;
+  const { data, error } = await sb.from("profiles").select("role").eq("id", user.id).single();
+  if (error) throw error;
+  role = data.role;
+  $("who").textContent = `${user.email} (${role === "organizer" ? "organisateur" : "participant"})`;
+  $("auth").classList.add("hidden"); $("app").classList.remove("hidden"); $("logout").classList.remove("hidden");
+  $("participant").classList.toggle("hidden", role !== "participant");
+  $("organizer").classList.toggle("hidden", role !== "organizer");
+  await loadEvents(); await refreshMine(); subscribe();
+}
+
+// ---------- Événements + temps réel ----------
+async function loadEvents() {
+  const { data, error } = await sb.from("events").select("*").gt("starts_at", new Date().toISOString()).order("starts_at");
+  if (error) throw error;
+  events = new Map(data.map((e) => [e.id, e])); renderEvents();
+}
+function renderEvents() {
+  const rows = [...events.values()].sort((a, b) => a.starts_at.localeCompare(b.starts_at)).map((e) => {
+    const left = e.capacity - e.seats_taken;
+    const btn = role === "participant" ? `<button data-act="book" data-id="${esc(e.id)}" ${left <= 0 ? "disabled" : ""}>Réserver</button>` : "";
+    return `<tr><td>${esc(e.title)}</td><td>${fmt(e.starts_at)}</td><td>${esc(e.location)}</td>
+      <td class="${left <= 0 ? "full" : ""}">${left <= 0 ? "Complet" : left} / ${e.capacity}</td><td>${btn}</td></tr>`;
+  });
+  $("events").innerHTML = rows.join("") || `<tr><td colspan="5" class="muted">Aucun événement à venir</td></tr>`;
+}
+function subscribe() {
+  if (liveChannel) return;
+  liveChannel = sb.channel("live")
+    .on("postgres_changes", { event: "*", schema: "public", table: "events" }, (p) => {
+      if (p.eventType === "DELETE") events.delete(p.old.id);
+      else if (new Date(p.new.starts_at) > new Date()) events.set(p.new.id, p.new);
+      renderEvents();
+      clearTimeout(refreshTimer); refreshTimer = setTimeout(guard(refreshMine), 400);
+    })
+    .on("postgres_changes", { event: "*", schema: "public", table: "tickets" }, () => guard(refreshTickets)())
+    .subscribe();
+}
+
+// ---------- Participant ----------
+async function book(eventId) {
+  // Même clé réutilisée tant qu'on n'a pas reçu de réponse : un clic répété ou un réseau capricieux ne crée pas 2 places.
+  const key = (bookKeys[eventId] ??= crypto.randomUUID());
+  const row = (await rpc("book_seat", { p_event: eventId, p_idempotency_key: key }))[0];
+  delete bookKeys[eventId];
+  if (row.out_status === "sold_out") note("Désolé, l'événement est complet.");
+  else if (row.out_status === "already_booked") note("Vous avez déjà une place pour cet événement.");
+  else note("Place réservée : confirmez-la dans les 10 minutes.", true);
+  await refreshMine();
+}
+async function refreshMine() { if (role === "participant") { await refreshReservations(); await refreshTickets(); } else if (role === "organizer") await refreshOrganizer(); }
+
+async function refreshReservations() {
+  const { data, error } = await sb.from("reservations").select("id,status,expires_at,events(title,starts_at)")
+    .eq("user_id", user.id).in("status", ["pending", "confirmed"]).order("created_at", { ascending: false });
+  if (error) throw error;
+  $("my-res").innerHTML = data.map((r) => {
+    const exp = r.status === "pending" ? ` <span class="muted" data-exp="${esc(r.expires_at)}"></span>` : "";
+    const confirm = r.status === "pending" ? `<button data-act="confirm" data-id="${esc(r.id)}">Confirmer</button>` : "";
+    return `<tr><td>${esc(r.events?.title)}</td><td>${STATUS[r.status]}${exp}</td>
+      <td>${confirm} <button data-act="cancel" data-id="${esc(r.id)}">Annuler</button></td></tr>`;
+  }).join("") || `<tr><td colspan="3" class="muted">Aucune réservation</td></tr>`;
+  tick();
+}
+async function refreshTickets() {
+  if (role !== "participant") return;
+  const { data, error } = await sb.from("tickets").select("id,status,qr_path,events(title,starts_at),reservations(status)").order("created_at", { ascending: false });
+  if (error) throw error;
+  const live = data.filter((t) => ["pending", "confirmed"].includes(t.reservations?.status));
+  const paths = live.filter((t) => t.status === "ready" && t.qr_path && t.reservations?.status === "confirmed").map((t) => t.qr_path);  const urls = {};
+  if (paths.length) {
+    const { data: signed } = await sb.storage.from("tickets").createSignedUrls(paths, 600);
+    (signed || []).forEach((s) => (urls[s.path] = s.signedUrl));
+  }
+  $("my-tickets").innerHTML = live.map((t) => `<div class="ticket"><strong>${esc(t.events?.title)}</strong><br>
+    <span class="muted">${t.events ? fmt(t.events.starts_at) : ""}</span><br>
+    ${t.status === "ready" && urls[t.qr_path] ? `<img class="qr" alt="QR code" src="${esc(urls[t.qr_path])}"><br>Prêt`
+  : t.status === "ready" ? "Billet prêt : confirmez la réservation pour afficher le QR"
+  : "Billet en cours de génération…"}</div>`).join("") || `<span class="muted">Aucun billet</span>`;
+}
+const confirmRes = (id) => rpc("confirm_my_reservation", { p_id: id }).then(() => { note("Réservation confirmée.", true); return refreshMine(); });
+const cancelRes = (id) => rpc("cancel_my_reservation", { p_id: id }).then(() => { note("Réservation annulée, la place est libérée.", true); return refreshMine(); });
+
+// ---------- Organisateur ----------
+async function refreshOrganizer() {
+  const [own, sales, res] = await Promise.all([
+    sb.from("events").select("*").eq("organizer_id", user.id).order("starts_at"),
+    sb.from("sales_by_channel").select("*").order("title"),
+    sb.from("reservations").select("id,status,channel,customer_ref,user_id,created_at,events(title)").order("created_at", { ascending: false }).limit(200),
+  ]);
+  for (const r of [own, sales, res]) if (r.error) throw r.error;
+  $("my-events").innerHTML = own.data.map((e) => `<tr><td>${esc(e.title)} <span class="muted">${esc(e.location)}</span></td><td>${fmt(e.starts_at)}</td>
+    <td>${e.capacity}</td><td>${e.seats_taken}</td><td><button data-act="edit-event" data-id="${esc(e.id)}">Modifier</button></td></tr>`).join("")
+    || `<tr><td colspan="5" class="muted">Aucun événement</td></tr>`;
+  window.__own = new Map(own.data.map((e) => [e.id, e]));
+  $("sales").innerHTML = sales.data.map((s) => `<tr><td>${esc(s.title)}</td><td>${esc(s.channel)}</td><td>${s.held}</td><td>${s.confirmed}</td></tr>`).join("")
+    || `<tr><td colspan="4" class="muted">Aucune vente</td></tr>`;
+  $("org-res").innerHTML = res.data.map((r) => `<tr><td>${esc(r.events?.title)}</td><td>${esc(r.channel)}</td>
+    <td>${r.customer_ref ? esc(r.customer_ref) : "compte " + esc((r.user_id || "").slice(0, 8))}</td><td>${STATUS[r.status]}</td><td>${fmt(r.created_at)}</td></tr>`).join("")
+    || `<tr><td colspan="5" class="muted">Aucune réservation</td></tr>`;
+}
+function fillForm(e) {
+  $("ev-id").value = e?.id ?? ""; $("ev-title").value = e?.title ?? ""; $("ev-loc").value = e?.location ?? "";
+  $("ev-cap").value = e?.capacity ?? "";
+  $("ev-date").value = e ? new Date(new Date(e.starts_at) - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16) : "";
+}
+async function saveEvent() {
+  const f = { title: $("ev-title").value.trim(), location: $("ev-loc").value.trim(), capacity: parseInt($("ev-cap").value, 10),
+    starts_at: $("ev-date").value ? new Date($("ev-date").value).toISOString() : null };
+  if (!f.title || !f.location || !f.starts_at || !(f.capacity > 0)) return note("Titre, date, lieu et capacité (> 0) sont requis.");
+  const id = $("ev-id").value;
+  const { error } = id ? await sb.from("events").update(f).eq("id", id) : await sb.from("events").insert({ ...f, organizer_id: user.id });
+  if (error) throw new Error(error.message.includes("capacity_below") ? "Capacité inférieure au nombre de places déjà prises." : error.message);
+  note("Événement enregistré.", true); fillForm(null); await loadEvents(); await refreshOrganizer();
+}
+
+// ---------- Compte à rebours et événements UI ----------
+function tick() {
+  document.querySelectorAll("[data-exp]").forEach((el) => {
+    const s = Math.round((new Date(el.dataset.exp) - Date.now()) / 1000);
+    el.textContent = s > 0 ? `(expire dans ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")})` : "(expirée : place remise en vente)";
+  });
+}
+setInterval(tick, 1000);
+
+document.addEventListener("click", guard(async (ev) => {
+  const b = ev.target.closest("[data-act]"); if (!b) return;
+  const id = b.dataset.id;
+  switch (b.dataset.act) {
+    case "login": return login();
+    case "signup": return signup();
+    case "logout": return sb.auth.signOut();
+    case "book": return book(id);
+    case "confirm": return confirmRes(id);
+    case "cancel": return cancelRes(id);
+    case "save-event": return saveEvent();
+    case "reset-event": return fillForm(null);
+    case "edit-event": return fillForm(window.__own.get(id));
+  }
+}));
+
+sb.auth.onAuthStateChange((_evt, session) => { setTimeout(() => guard(bootstrap)(session), 0); });
+sb.auth.getSession().then(({ data }) => guard(bootstrap)(data.session));
+</script>
+</body>
+</html>
